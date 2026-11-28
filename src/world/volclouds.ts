@@ -8,6 +8,15 @@ import * as Cesium from 'cesium';
 const FS = /* glsl */ `
 uniform sampler2D colorTexture;
 uniform sampler2D depthTexture;
+
+uniform vec3 u_fn;   // near, far of the nearest frustum (what is left in the depth buffer), 1 = logarithmic depth
+// eye-space distance along the view axis from the depth buffer (czm_currentFrustum and
+// czm_oneOverLog2FarDepthFromNearPlusOne do not describe that frustum during post-processing)
+float eyeZ(float depth) {
+  float n = u_fn.x, f = u_fn.y;
+  if (u_fn.z > 0.5) return exp2(depth * log2(f - n + 1.0)) - 1.0 + n;
+  return n * f / max(f - depth * (f - n), 1e-6);
+}
 uniform mat3 u_enu;        // world -> local east/north/up at the camera
 uniform float u_camH;      // camera height (m)
 uniform float u_R;         // local Earth radius (m)
@@ -91,7 +100,7 @@ void main() {
   if (depth < 1.0) {
     // the depth buffer holds logarithmic depth: decode it to the eye-space distance along the view axis
     vec3 dirEC = normalize(eyeP.xyz);
-    float z = exp2(depth / czm_oneOverLog2FarDepthFromNearPlusOne) - 1.0 + czm_currentFrustum.x;
+    float z = eyeZ(depth);
     // trusted for nearby geometry only (the aircraft, the cockpit, a jet bridge); far terrain lies below the
     // cloud layers anyway, so it never needs to hide them
     if (z < 1500.0) sceneDist = z / max(1e-3, -dirEC.z);
@@ -155,6 +164,15 @@ void main() {
 const COMP_FS = /* glsl */ `
 uniform sampler2D colorTexture;
 uniform sampler2D depthTexture;
+
+uniform vec3 u_fn;   // near, far of the nearest frustum (what is left in the depth buffer), 1 = logarithmic depth
+// eye-space distance along the view axis from the depth buffer (czm_currentFrustum and
+// czm_oneOverLog2FarDepthFromNearPlusOne do not describe that frustum during post-processing)
+float eyeZ(float depth) {
+  float n = u_fn.x, f = u_fn.y;
+  if (u_fn.z > 0.5) return exp2(depth * log2(f - n + 1.0)) - 1.0 + n;
+  return n * f / max(f - depth * (f - n), 1e-6);
+}
 uniform sampler2D cloudTexture;
 uniform float u_debug;
 uniform float u_inside;   // camera inside a cloud layer: near things are fogged too
@@ -165,10 +183,14 @@ void main() {
   // nearby geometry (the aircraft, the cockpit) is in front of the clouds unless we are inside one
   float depth = czm_readDepth(depthTexture, v_textureCoordinates);
   float z = 1e9;
-  if (depth < 1.0) z = exp2(depth / czm_oneOverLog2FarDepthFromNearPlusOne) - 1.0 + czm_currentFrustum.x;
+  if (depth < 1.0) z = eyeZ(depth);
   if (u_debug > 3.5) { out_FragColor = vec4(z / 2000.0, depth, 0.0, 1.0); return; }
-  float near = (1.0 - smoothstep(1200.0, 1800.0, z)) * (1.0 - u_inside);
-  c = mix(c, vec4(0.0, 0.0, 0.0, 1.0), near);
+  float near = 1.0 - smoothstep(150.0, 300.0, z);   // the aircraft, the cockpit (sharp edges); farther things are cut by the march itself
+  // inside a cloud layer the half-resolution march may not see nearby geometry and fogs the whole layer over
+  // it: nearby things only get a veil growing with their distance (none on the cockpit, a light one on the
+  // aircraft seen from the chase camera)
+  float keep = u_inside > 0.5 ? mix(1.0, clamp(z / 600.0, 0.0, 1.0), near) : 1.0 - near;
+  c = mix(vec4(0.0, 0.0, 0.0, 1.0), c, keep);
   out_FragColor = vec4(s.rgb * c.a + c.rgb, s.a);
 }`;
 
@@ -177,7 +199,7 @@ export interface CloudLayerIn { base: number; top: number; cover: number }
 export class VolumetricClouds {
   stage: Cesium.PostProcessStage;
   private enu = new Cesium.Matrix3();
-  private u = { camH: 0, R: 6371000, anchor: new Cesium.Cartesian3(), l: [new Cesium.Cartesian4(), new Cesium.Cartesian4(), new Cesium.Cartesian4()], time: 0, wind: new Cesium.Cartesian2(), steps: 40, night: 0, inside: 0 };
+  private u = { fn: new Cesium.Cartesian3(1, 1000, 1), camH: 0, R: 6371000, anchor: new Cesium.Cartesian3(), l: [new Cesium.Cartesian4(), new Cesium.Cartesian4(), new Cesium.Cartesian4()], time: 0, wind: new Cesium.Cartesian2(), steps: 40, night: 0, inside: 0 };
   private anchor: Cesium.Cartesian3 | null = null;
   private anchorInv = new Cesium.Matrix4();
   private t0 = performance.now();
@@ -191,10 +213,10 @@ export class VolumetricClouds {
       name: 'sky_vol_march', fragmentShader: FS, textureScale: 0.5,
       uniforms: {
         u_enu: () => this.enu, u_camH: () => u.camH, u_R: () => u.R, u_anchor: () => u.anchor,
-        u_l0: () => u.l[0], u_l1: () => u.l[1], u_l2: () => u.l[2], u_time: () => u.time, u_wind: () => u.wind, u_steps: () => u.steps, u_night: () => u.night, u_debug: () => this.debug,
+        u_l0: () => u.l[0], u_l1: () => u.l[1], u_l2: () => u.l[2], u_time: () => u.time, u_wind: () => u.wind, u_steps: () => u.steps, u_night: () => u.night, u_debug: () => this.debug, u_fn: () => u.fn,
       },
     });
-    const comp = new Cesium.PostProcessStage({ name: 'sky_vol_comp', fragmentShader: COMP_FS, uniforms: { cloudTexture: 'sky_vol_march', u_debug: () => this.debug, u_inside: () => u.inside } });
+    const comp = new Cesium.PostProcessStage({ name: 'sky_vol_comp', fragmentShader: COMP_FS, uniforms: { cloudTexture: 'sky_vol_march', u_debug: () => this.debug, u_inside: () => u.inside, u_fn: () => u.fn } });
     this.stage = scene.postProcessStages.add(new Cesium.PostProcessStageComposite({ name: 'sky_volclouds', stages: [march, comp], inputPreviousStageTexture: false })) as unknown as Cesium.PostProcessStage;
     this.stage.enabled = false;
   }
@@ -209,6 +231,13 @@ export class VolumetricClouds {
     const carto = Cesium.Cartographic.fromCartesian(cam);
     if (!carto) return;
     u.camH = carto.height;
+    // the nearest frustum of the last frame: its geometry is what the depth buffer holds near the camera
+    const sc = scene as unknown as { _view?: { frustumCommandsList?: { near: number; far: number }[] }; frameState?: { useLogDepth?: boolean } };
+    const f0 = sc._view?.frustumCommandsList?.[0];
+    if (f0 && f0.far > f0.near) { u.fn.x = f0.near; u.fn.y = f0.far; }
+    // measured: the depth texture handed to post-processing holds plain perspective depth (the aircraft 78 m
+    // away read 0.99616 with near 0.3 m), not the logarithmic depth the uniforms suggest
+    u.fn.z = 0;
     u.R = Cesium.Cartesian3.magnitude(cam) - carto.height;
     const m4 = Cesium.Transforms.eastNorthUpToFixedFrame(cam);
     // world -> ENU: transpose of the ENU axes (column-major Matrix3 from the rotation part)

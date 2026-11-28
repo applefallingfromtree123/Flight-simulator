@@ -1052,7 +1052,12 @@ class App {
     if (this.wxT <= 0) { this.wxT = 2; w.updateWeather(this.weather, ac); }
     // weather effects
     const cloud = inCloud(this.weather, eyeAlt);
-    $('cloudfx').style.opacity = String(cloud * 0.93);
+    // The flat white screen overlay used to switch on whenever the eye was between a layer's base and top
+    // (cover × 93 %), cloud or no cloud: in broken cloud it whited out the screen and hid the aircraft. The
+    // volumetric clouds draw being inside a cloud themselves; the overlay is only for the billboard clouds
+    // (low quality), and only in a near-solid layer.
+    const solid = Math.max(0, Math.min(1, (cloud - 0.8) / 0.2));
+    $('cloudfx').style.opacity = String(w.effects.vol.stage.enabled ? 0 : solid * 0.85);
     const topCloud = Math.max(0, ...this.weather.clouds.map(x => x.top));
     // animated rain / snow (shader) on medium+; the old CSS streaks only on low quality
     const precipOn = !!this.weather.precip && eyeAlt < topCloud;
